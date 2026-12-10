@@ -1,20 +1,22 @@
 import { useState, useEffect, useRef } from 'react';
 import React from 'react';
-import axios from 'axios';
 
 // Composants
 import PlanningTable from './PlanningTable';
 import Bilan from './Bilan';
+import { ConfigManager } from './ConfigManager';
 
 // Utils
 import { parseGoogleSheet } from './utils/sheetParser';
 import { convertPreAssignmentsToRows } from './utils/dataConverters';
 import { decimalToTime, timeToDecimal } from './utils/timeConverters';
 
-// Import de TYPE
-import type { AppConfig, ExclusionRule } from './utils/types';
+// Services / Plug-in Solver
+import { optimizePlanning, DEFAULT_SOLVER_URL } from './services/solver';
 
-const API_URL = "https://ttttty-ty.hf.space/api/optimize"; 
+// Import de TYPE
+import type { AppConfig } from './utils/types';
+import type { PlanningRow } from './services/solver';
 
 // ==========================================
 // 1. STYLES & CONSTANTES
@@ -28,16 +30,14 @@ const secondaryButtonStyle: React.CSSProperties = { width: '100%', background: '
 const rowStyle: React.CSSProperties = { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 };
 const numberInputStyle: React.CSSProperties = { width: 50, padding: '4px 8px', textAlign: 'right', fontSize: 12, border: '1px solid #cbd5e1', borderRadius: 4, fontWeight: 600, color: '#334155' };
 
-const selectStyle: React.CSSProperties = { padding: 6, borderRadius: 4, border: '1px solid #cbd5e1', fontSize: 12 };
-const addButtonStyle = (col: string, bg: string, bord: string): React.CSSProperties => ({ fontSize: 11, padding: '4px 12px', background: bg, color: col, border: `1px solid ${bord}`, borderRadius: 4, cursor: 'pointer', fontWeight: 600 });
-const tagStyle = (col: string, bg: string, bord: string): React.CSSProperties => ({ display: 'flex', alignItems: 'center', background: bg, border: `1px solid ${bord}`, borderRadius: 6, padding: '4px 8px', fontSize: 12, color: col, fontWeight: 600 });
-
 const DEFAULT_CONFIG: AppConfig = {
   ANNEE: 2026,
   SHEET_URL: "https://docs.google.com/spreadsheets/d/1lLtFisk983kJ-Yu0rtPyJAoweHxnsKwzen_J1rxsJes/edit", 
   CONTROLEURS: ["GAO", "WBR", "PLC", "CML", "BBD", "LAK", "MZN", "TRT", "CLO", "LNN", "KGR", "FRD", "DAZ", "GNC", "DTY", "JCT"],
   CONTROLLERS_AFFECTES_BUREAU: [],
   CONTROLLERS_PARITE_STRICTE: [],
+  CONTROLLERS_TRIPLET: [],
+  CONTROLLERS_TRIPLET_STRICTE: [],
   AGENT_WORK_RATES: {},
   AGENT_BALANCES: {},
   EXCLUSIONS: [], 
@@ -60,11 +60,33 @@ const DEFAULT_CONFIG: AppConfig = {
     MAX_SHIFT_TOLERANCE: 1,
     BUFFER_DAYS: 4,
     REQUIRE_2_CONSECUTIVE_REST_DAYS: true,
+    REST_DAYS_MODE: 'rolling_7',
     LOCKED_UNTIL_DAY: 0,
     WEIGHT_EQUITY: 1000,
     WEIGHT_OPTIONAL: 500
   }
 };
+
+// --- Versions de planning conservées (V0 → V9) ---
+const MAX_SAVED_VERSIONS = 10;
+const SAVED_PLANNINGS_KEY = 'tds_saved_plannings';
+
+interface SavedPlanning {
+  version: number;      // 0..9 → affiché "V0".."V9"
+  data: PlanningRow[];        // lignes du planning (format solver : { Agent, "1": "M", ... })
+  year: number;
+  startDay: number;
+  endDay: number;
+  createdAt: string;    // ISO
+}
+
+type TabId = 'planning' | 'desiderata' | 'bilan' | 'config' | `v${number}`;
+
+const versionLabel = (v: number) => `V${v}`;
+
+const toolbarButtonStyle = (bg: string, color: string, border: string): React.CSSProperties => ({
+  background: bg, color, border: `1px solid ${border}`, padding: '6px 12px', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5
+});
 
 const TimeInput = ({ val, onSave }: { val: number, onSave: (v: number) => void }) => {
     const [displayVal, setDisplayVal] = useState(decimalToTime(val));
@@ -88,27 +110,19 @@ function App() {
   const [planning, setPlanning] = useState<any[]>([]);
   
   const [softConstraints, setSoftConstraints] = useState<Set<string>>(new Set());
-  const [hideOff, setHideOff] = useState(true);
+  const [orangeConstraints, setOrangeConstraints] = useState<Set<string>>(new Set());
   const [optionalCoverage, setOptionalCoverage] = useState<Record<string, string[]>>({});
 
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState<{type: string, msg: string}>({type:'', msg:''});
-  const [activeTab, setActiveTab] = useState<'planning' | 'desiderata' | 'bilan' | 'config'>('planning');
+  const [activeTab, setActiveTab] = useState<TabId>('planning');
+  const [savedPlannings, setSavedPlannings] = useState<SavedPlanning[]>([]);
+  // Version sous laquelle le planning courant a été conservé (null = pas encore conservé)
+  const [currentPlanningVersion, setCurrentPlanningVersion] = useState<number | null>(null);
   const [zoomLevel, setZoomLevel] = useState(100);
   const [showDesiderataMatch, setShowDesiderataMatch] = useState(false);
   const [showSidebar, setShowSidebar] = useState(true);
-
-  // États Config
-  const [selectedAgentConfig, setSelectedAgentConfig] = useState<string>("");
-  const [newCycleOr1, setNewCycleOr1] = useState("");
-  const [newCycleOr2, setNewCycleOr2] = useState("");
-  const [newCycleAg1, setNewCycleAg1] = useState("");
-  const [newCycleAg2, setNewCycleAg2] = useState("");
-
-  const [exclA1, setExclA1] = useState("");
-  const [exclA2, setExclA2] = useState("");
-  const [exclStrict, setExclStrict] = useState(true);
-  const [exclDays, setExclDays] = useState<number[]>([]); 
 
   const gridRef = useRef<any>(null);
 
@@ -119,12 +133,92 @@ function App() {
         setConfig(parsed);
         if (parsed.ANNEE) setYear(parsed.ANNEE);
     }
+    try {
+        const savedVersions = localStorage.getItem(SAVED_PLANNINGS_KEY);
+        if (savedVersions) {
+            const parsedVersions = JSON.parse(savedVersions);
+            if (Array.isArray(parsedVersions)) setSavedPlannings(parsedVersions);
+        }
+    } catch (err) {
+        console.error("Lecture des versions de planning impossible", err);
+    }
   }, []);
+
+  const persistSavedPlannings = (list: SavedPlanning[]) => {
+      setSavedPlannings(list);
+      try {
+          localStorage.setItem(SAVED_PLANNINGS_KEY, JSON.stringify(list));
+      } catch (err) {
+          console.error("Sauvegarde des versions de planning impossible", err);
+          setStatus({ type: 'error', msg: "Versions conservées pour cette session uniquement (stockage navigateur indisponible)." });
+      }
+  };
+
+  const activeVersion: SavedPlanning | undefined = activeTab.startsWith('v')
+      ? savedPlannings.find(p => p.version === Number(activeTab.slice(1)))
+      : undefined;
+
+  const handleSavePlanning = () => {
+      if (planning.length === 0) return;
+      const used = new Set(savedPlannings.map(p => p.version));
+      let version = -1;
+      for (let i = 0; i < MAX_SAVED_VERSIONS; i++) { if (!used.has(i)) { version = i; break; } }
+      if (version === -1) {
+          setStatus({ type: 'error', msg: `Limite atteinte (V0 à V${MAX_SAVED_VERSIONS - 1}). Supprimez une version pour en conserver une nouvelle.` });
+          return;
+      }
+      const entry: SavedPlanning = {
+          version,
+          data: JSON.parse(JSON.stringify(planning)),
+          year, startDay, endDay,
+          createdAt: new Date().toISOString()
+      };
+      persistSavedPlannings([...savedPlannings, entry].sort((a, b) => a.version - b.version));
+      setCurrentPlanningVersion(version);
+      setStatus({ type: 'success', msg: `Planning conservé dans l'onglet ${versionLabel(version)}.` });
+  };
+
+  const handleDeleteVersion = (version: number) => {
+      if (!window.confirm(`Supprimer définitivement le planning ${versionLabel(version)} ?`)) return;
+      persistSavedPlannings(savedPlannings.filter(p => p.version !== version));
+      if (currentPlanningVersion === version) setCurrentPlanningVersion(null);
+      if (activeTab === `v${version}`) setActiveTab('planning');
+      setStatus({ type: 'success', msg: `Planning ${versionLabel(version)} supprimé.` });
+  };
+
+  // Remplace le contenu de l'onglet Désidérata par les affectations d'un planning
+  const handleInjectIntoDesiderata = (rows: any[], label: string) => {
+      if (!rows || rows.length === 0) return;
+      if (!window.confirm(`Remplacer tout le contenu de l'onglet Désidérata par le planning ${label} ?\n\nLes jours OFF ne seront pas repris (cases laissées vides).\nLes marquages Soft (violet) et Orange seront réinitialisés.`)) return;
+
+      const next: Record<string, Record<string, string>> = {};
+      rows.forEach(row => {
+          const agent = row?.Agent;
+          if (!agent) return;
+          const days: Record<string, string> = {};
+          Object.entries(row).forEach(([key, value]) => {
+              if (key === 'Agent' || !/^\d+$/.test(key)) return;
+              const code = value === null || value === undefined ? '' : String(value).trim().toUpperCase();
+              // Les jours OFF ne sont pas injectés : la case reste libre pour le solveur
+              if (code && !['OFF', 'O', '0'].includes(code)) days[key] = code;
+          });
+          next[agent] = days;
+      });
+      // Conserver les agents de la config absents du planning (lignes vides)
+      (config.CONTROLEURS || []).forEach(agent => { if (!next[agent]) next[agent] = {}; });
+
+      setPreAssignments(next);
+      setSoftConstraints(new Set());
+      setOrangeConstraints(new Set());
+      setStatus({ type: 'success', msg: `Planning ${label} injecté dans les désidérata.` });
+      setActiveTab('desiderata');
+  };
 
   const updateConfig = (newConfig: AppConfig) => { setConfig(newConfig); localStorage.setItem('tds_config', JSON.stringify(newConfig)); };
   const handleYearChange = (val: string) => { setYear(parseInt(val) || 2026); updateConfig({ ...config, ANNEE: parseInt(val) || 2026 }); };
   const handleContratChange = (field: keyof typeof config.CONTRAT, val: string) => { updateConfig({ ...config, CONTRAT: { ...config.CONTRAT, [field]: parseInt(val) || 0 } }); };
   const handleUrlChange = (url: string) => { updateConfig({ ...config, SHEET_URL: url }); };
+  const handleSolverUrlChange = (url: string) => { updateConfig({ ...config, SOLVER_URL: url }); };
 
   const handleAddVacation = () => {
       const code = window.prompt("Code ?")?.toUpperCase().trim();
@@ -151,76 +245,6 @@ function App() {
       updateConfig({ ...config, CONTROLLERS_AFFECTES_BUREAU: (config.CONTROLLERS_AFFECTES_BUREAU || []).filter(a => a !== agent) });
   };
 
-  const handleAddExclusion = () => {
-      if (!exclA1 || !exclA2) return alert("Sélectionnez 2 agents.");
-      if (exclA1 === exclA2) return alert("Un agent ne peut s'exclure lui-même.");
-      const newExcl: ExclusionRule = { agent1: exclA1, agent2: exclA2, isStrict: exclStrict, days: exclDays };
-      const currentList = config.EXCLUSIONS || [];
-      updateConfig({ ...config, EXCLUSIONS: [...currentList, newExcl] });
-      setExclA1(""); setExclA2(""); setExclDays([]); setExclStrict(true);
-  };
-  
-  const handleDeleteExclusion = (idx: number) => {
-      const currentList = [...(config.EXCLUSIONS || [])];
-      currentList.splice(idx, 1);
-      updateConfig({ ...config, EXCLUSIONS: currentList });
-  };
-
-  const toggleExclusionDay = (dayIndex: number) => {
-      if (exclDays.includes(dayIndex)) {
-          setExclDays(exclDays.filter(d => d !== dayIndex));
-      } else {
-          setExclDays([...exclDays, dayIndex].sort((a,b) => a-b));
-      }
-  };
-
-  const handleAddCycle = (type: 'OR' | 'ARGENT') => {
-      if (!selectedAgentConfig) return;
-      const v1 = type === 'OR' ? newCycleOr1 : newCycleAg1;
-      const v2 = type === 'OR' ? newCycleOr2 : newCycleAg2;
-      if (!v1 || !v2) return alert("Sélectionnez 2 vacations");
-      const currentCycles = config.CYCLES || {};
-      const agentCycles = currentCycles[selectedAgentConfig] || { OR: [], ARGENT: [] };
-      const list = agentCycles[type] || [];
-      if (list.some((pair: string[]) => pair[0] === v1 && pair[1] === v2)) return;
-      const newAgentCycles = { ...agentCycles, [type]: [...list, [v1, v2]] };
-      updateConfig({ ...config, CYCLES: { ...currentCycles, [selectedAgentConfig]: newAgentCycles } });
-  };
-
-  const handleDeleteCycle = (type: 'OR' | 'ARGENT', idx: number) => {
-      if (!selectedAgentConfig) return;
-      const currentCycles = config.CYCLES || {};
-      const agentCycles = currentCycles[selectedAgentConfig];
-      if (!agentCycles) return;
-      const list = [...(agentCycles[type] || [])];
-      list.splice(idx, 1);
-      updateConfig({ ...config, CYCLES: { ...currentCycles, [selectedAgentConfig]: { ...agentCycles, [type]: list } } });
-  };
-
-  const handleCycleSettingChange = (field: 'STRICT_MODE' | 'BONUS_OR' | 'BONUS_ARGENT', value: any) => {
-      if (!selectedAgentConfig) return;
-      const currentCycles = config.CYCLES || {};
-      const agentCycles = currentCycles[selectedAgentConfig] || { OR: [], ARGENT: [] };
-      const newAgentCycles = { ...agentCycles, [field]: value };
-      updateConfig({ ...config, CYCLES: { ...currentCycles, [selectedAgentConfig]: newAgentCycles } });
-  };
-
-  const handleToggleParity = () => {
-      if (!selectedAgentConfig) return;
-      const currentList = config.CONTROLLERS_PARITE_STRICTE || [];
-      const newList = currentList.includes(selectedAgentConfig) 
-          ? currentList.filter(a => a !== selectedAgentConfig) 
-          : [...currentList, selectedAgentConfig];
-      updateConfig({ ...config, CONTROLLERS_PARITE_STRICTE: newList });
-  };
-
-  const handleRateChange = (rate: string) => {
-      if (!selectedAgentConfig) return;
-      const val = parseInt(rate);
-      const newRates = { ...config.AGENT_WORK_RATES, [selectedAgentConfig]: isNaN(val) ? 100 : val };
-      updateConfig({ ...config, AGENT_WORK_RATES: newRates });
-  };
-
   const handleUpdateBalance = (agent: string, value: number) => {
       const currentBalances = config.AGENT_BALANCES || {};
       if (value === 0) {
@@ -230,88 +254,6 @@ function App() {
       } else {
           updateConfig({ ...config, AGENT_BALANCES: { ...currentBalances, [agent]: value } });
       }
-  };
-
-  const handleAddAgent = () => {
-      const newAgent = window.prompt("Trigramme du nouveau contrôleur ?")?.toUpperCase().trim();
-      if (!newAgent) return;
-      const currentList = config.CONTROLEURS || [];
-      if (currentList.includes(newAgent)) return alert("Ce contrôleur existe déjà !");
-      updateConfig({ ...config, CONTROLEURS: [...currentList, newAgent] });
-      setSelectedAgentConfig(newAgent); 
-  };
-
-  const handleRenameAgent = (oldName: string) => {
-      const newName = window.prompt(`Renommer ${oldName} en :`, oldName)?.toUpperCase().trim();
-      if (!newName || newName === oldName) return;
-      const currentList = config.CONTROLEURS || [];
-      if (currentList.includes(newName)) return alert("Nom déjà utilisé !");
-
-      const newList = currentList.map(a => a === oldName ? newName : a);
-      const newConfig = { ...config, CONTROLEURS: newList };
-      
-      if (newConfig.AGENT_WORK_RATES && newConfig.AGENT_WORK_RATES[oldName]) {
-          newConfig.AGENT_WORK_RATES[newName] = newConfig.AGENT_WORK_RATES[oldName];
-          delete newConfig.AGENT_WORK_RATES[oldName];
-      }
-      if (newConfig.AGENT_BALANCES && newConfig.AGENT_BALANCES[oldName]) {
-          newConfig.AGENT_BALANCES[newName] = newConfig.AGENT_BALANCES[oldName];
-          delete newConfig.AGENT_BALANCES[oldName];
-      }
-      if (newConfig.CONTROLLERS_AFFECTES_BUREAU?.includes(oldName)) {
-          newConfig.CONTROLLERS_AFFECTES_BUREAU = newConfig.CONTROLLERS_AFFECTES_BUREAU.map(a => a === oldName ? newName : a);
-      }
-      if (newConfig.CONTROLLERS_PARITE_STRICTE?.includes(oldName)) {
-          newConfig.CONTROLLERS_PARITE_STRICTE = newConfig.CONTROLLERS_PARITE_STRICTE.map(a => a === oldName ? newName : a);
-      }
-      if (newConfig.CYCLES && newConfig.CYCLES[oldName]) {
-          newConfig.CYCLES[newName] = newConfig.CYCLES[oldName];
-          delete newConfig.CYCLES[oldName];
-      }
-      if (newConfig.EXCLUSIONS) {
-          newConfig.EXCLUSIONS = newConfig.EXCLUSIONS.map(e => ({
-              ...e,
-              agent1: e.agent1 === oldName ? newName : e.agent1,
-              agent2: e.agent2 === oldName ? newName : e.agent2
-          }));
-      }
-
-      updateConfig(newConfig);
-      if (selectedAgentConfig === oldName) setSelectedAgentConfig(newName);
-  };
-
-  const handleDeleteAgent = (agentToRemove: string) => {
-      if (!window.confirm(`Supprimer DÉFINITIVEMENT le contrôleur ${agentToRemove} et tous ses réglages ?`)) return;
-
-      const currentList = config.CONTROLEURS || [];
-      const newList = currentList.filter(a => a !== agentToRemove);
-      const newConfig = { ...config, CONTROLEURS: newList };
-      
-      if (newConfig.AGENT_WORK_RATES) delete newConfig.AGENT_WORK_RATES[agentToRemove];
-      if (newConfig.AGENT_BALANCES) delete newConfig.AGENT_BALANCES[agentToRemove];
-      if (newConfig.CYCLES) delete newConfig.CYCLES[agentToRemove];
-      if (newConfig.CONTROLLERS_AFFECTES_BUREAU) {
-          newConfig.CONTROLLERS_AFFECTES_BUREAU = newConfig.CONTROLLERS_AFFECTES_BUREAU.filter(a => a !== agentToRemove);
-      }
-      if (newConfig.CONTROLLERS_PARITE_STRICTE) {
-          newConfig.CONTROLLERS_PARITE_STRICTE = newConfig.CONTROLLERS_PARITE_STRICTE.filter(a => a !== agentToRemove);
-      }
-      if (newConfig.EXCLUSIONS) {
-          newConfig.EXCLUSIONS = newConfig.EXCLUSIONS.filter(e => e.agent1 !== agentToRemove && e.agent2 !== agentToRemove);
-      }
-
-      updateConfig(newConfig);
-      if (selectedAgentConfig === agentToRemove) setSelectedAgentConfig("");
-  };
-
-  const handleMoveAgent = (index: number, direction: 'UP' | 'DOWN') => {
-      const list = [...(config.CONTROLEURS || [])];
-      if (direction === 'UP' && index > 0) {
-          [list[index - 1], list[index]] = [list[index], list[index - 1]];
-      } else if (direction === 'DOWN' && index < list.length - 1) {
-          [list[index + 1], list[index]] = [list[index], list[index + 1]];
-      } else { return; }
-      updateConfig({ ...config, CONTROLEURS: list });
   };
 
   const handleExportConfig = () => {
@@ -338,7 +280,28 @@ function App() {
   const handleToggleSoft = (agent: string, day: number) => {
       const key = `${agent}_${day}`;
       const s = new Set(softConstraints);
-      if (s.has(key)) s.delete(key); else s.add(key);
+      const o = new Set(orangeConstraints);
+      if (s.has(key)) {
+          s.delete(key);
+      } else {
+          s.add(key);
+          o.delete(key); // Mutuellement exclusif
+      }
+      setSoftConstraints(s);
+      setOrangeConstraints(o);
+  };
+
+  const handleToggleOrange = (agent: string, day: number) => {
+      const key = `${agent}_${day}`;
+      const o = new Set(orangeConstraints);
+      const s = new Set(softConstraints);
+      if (o.has(key)) {
+          o.delete(key);
+      } else {
+          o.add(key);
+          s.delete(key); // Mutuellement exclusif
+      }
+      setOrangeConstraints(o);
       setSoftConstraints(s);
   };
   const handleToggleRowSoft = (agent: string) => {
@@ -387,6 +350,52 @@ function App() {
       setSoftConstraints(softConstraints.size === count ? new Set() : allKeys);
   };
 
+  const handleClearDesiderata = () => {
+      if (!window.confirm("Êtes-vous sûr de vouloir effacer le contenu de toutes les cases de désidérata (en conservant les agents) ?")) return;
+      const cleared: any = {};
+      if (config.CONTROLEURS) {
+          config.CONTROLEURS.forEach(agent => {
+              cleared[agent] = {};
+          });
+      }
+      setPreAssignments(cleared);
+      setSoftConstraints(new Set());
+      setOrangeConstraints(new Set());
+      setStatus({ type: 'success', msg: 'Contenu des désidérata effacé.' });
+  };
+
+  const handleCellValueChanged = (event: any) => {
+      const agentName = event.data.Agent;
+      const dayStr = event.column.getColId();
+      const newValue = event.newValue;
+
+      if (!agentName || !dayStr) return;
+
+      const updatedPreAssignments = { ...preAssignments };
+      if (!updatedPreAssignments[agentName]) {
+          updatedPreAssignments[agentName] = {};
+      }
+
+      if (newValue === null || newValue === undefined || String(newValue).trim() === '') {
+          delete updatedPreAssignments[agentName][dayStr];
+          if (Object.keys(updatedPreAssignments[agentName]).length === 0) {
+              delete updatedPreAssignments[agentName];
+          }
+          // Nettoyer les contraintes soft/orange si la cellule est vidée
+          const key = `${agentName}_${dayStr}`;
+          const s = new Set(softConstraints);
+          const o = new Set(orangeConstraints);
+          s.delete(key);
+          o.delete(key);
+          setSoftConstraints(s);
+          setOrangeConstraints(o);
+      } else {
+          updatedPreAssignments[agentName][dayStr] = String(newValue).trim().toUpperCase();
+      }
+
+      setPreAssignments(updatedPreAssignments);
+  };
+
   const handleToggleOptionalCoverage = (dayNum: number, shiftCode: string) => {
       const dayStr = dayNum.toString();
       const current = optionalCoverage[dayStr] || [];
@@ -416,44 +425,79 @@ function App() {
         const importedAgents = Object.keys(data);
         updateConfig({ ...config, CONTROLEURS: importedAgents });
 
-        setPreAssignments(data); setSoftConstraints(new Set()); 
+        setPreAssignments(data); setSoftConstraints(new Set()); setOrangeConstraints(new Set()); 
         setStatus({type:'success', msg: `OK (${importedAgents.length} agents)`});
         setActiveTab('desiderata');
     } catch (e: any) { setStatus({type:'error', msg: `Erreur: ${e.toString()}`}); }
   };
 
   const handleOptimize = async () => {
-      setLoading(true); setStatus({type:'loading', msg:'Calcul...'});
+      setLoading(true); 
+      setProgress(5); 
+      setStatus({type:'loading', msg: 'Envoi au solveur...'});
+      
       const lockedUntil = config.CONTRAT?.LOCKED_UNTIL_DAY || 0;
       const lockedDays = [];
       for(let i = startDay; i <= lockedUntil; i++) lockedDays.push(i);
 
+      let secondsElapsed = 0;
+      const interval = setInterval(() => {
+          secondsElapsed += 1;
+          setProgress((prev) => (prev >= 90 ? 90 : prev + 5));
+          setStatus({
+              type: 'loading', 
+              msg: `Envoi au solveur... Résolution en cours (${secondsElapsed}s écoulée${secondsElapsed > 1 ? 's' : ''})`
+          });
+      }, 1000);
+
       try {
-          const res = await axios.post(API_URL, {
-              year, start_day: startDay, end_day: endDay, config,
-              pre_assignments: preAssignments,
-              soft_assignments: Array.from(softConstraints),
-              optional_coverage: optionalCoverage,
-              locked_days: lockedDays 
+          const res = await optimizePlanning({
+              year,
+              startDay,
+              endDay,
+              config,
+              preAssignments,
+              softConstraints: Array.from(softConstraints),
+              orangeConstraints: Array.from(orangeConstraints),
+              optionalCoverage,
+              lockedDays
           });
           
-          if (res.data.data) { 
-              let generatedPlanning = res.data.data;
+          clearInterval(interval);
+          setProgress(100);
+
+          if (res.success && res.data) { 
+              // Suppression des OFF : les jours non travaillés deviennent des cases vides
+              const generatedPlanning = res.data.map(row => {
+                  const cleaned: typeof row = {};
+                  Object.entries(row).forEach(([key, value]) => {
+                      const code = value === null || value === undefined ? '' : String(value).trim().toUpperCase();
+                      cleaned[key] = key !== 'Agent' && ['OFF', 'O', '0'].includes(code) ? '' : value;
+                  });
+                  return cleaned;
+              });
               const desiredOrder = Object.keys(preAssignments);
               if (desiredOrder.length > 0) {
                   generatedPlanning.sort((a: any, b: any) => {
                       const idxA = desiredOrder.indexOf(a.Agent);
                       const idxB = desiredOrder.indexOf(b.Agent);
-                      return (idxA === -1 ? 9999 : idxA) - (idxB === -1 ? 9999 : idxB);
+                      return (idxA=== -1 ? 9999 : idxA) - (idxB === -1 ? 9999 : idxB);
                   });
               }
-              setPlanning(generatedPlanning); 
-              setStatus({type:'success', msg:'Généré !'}); 
+              setPlanning(generatedPlanning);
+              setCurrentPlanningVersion(null);
+              setStatus({type:'success', msg:`Généré avec succès en ${secondsElapsed}s !`}); 
               setActiveTab('planning'); 
           }
-          else setStatus({type:'error', msg:'Infeasible'});
-      } catch(e) { setStatus({type:'error', msg:'Erreur API'}); }
-      finally { setLoading(false); }
+          else setStatus({type:'error', msg: res.message || 'Infeasible'});
+      } catch(e: any) { 
+          clearInterval(interval);
+          setStatus({type:'error', msg: e.message || 'Erreur API'}); 
+      }
+      finally { 
+          setLoading(false); 
+          setTimeout(() => setProgress(0), 1000);
+      }
   };
 
   const handleCopyToExcel = () => {
@@ -468,221 +512,63 @@ function App() {
       }
   };
 
-  const gridData = activeTab === 'desiderata' ? convertPreAssignmentsToRows(preAssignments) : planning;
+  const gridData = activeTab === 'desiderata'
+      ? convertPreAssignmentsToRows(preAssignments)
+      : activeVersion ? activeVersion.data : planning;
+  const isPlanningLikeTab = activeTab === 'planning' || !!activeVersion;
 
-  const renderConfigTab = () => {
-      const shifts = Object.keys(config.VACATIONS);
-      const agentConfig = (config.CYCLES || {})[selectedAgentConfig] || { OR: [], ARGENT: [] };
-      const isParity = (config.CONTROLLERS_PARITE_STRICTE || []).includes(selectedAgentConfig);
-      const rate = (config.AGENT_WORK_RATES && config.AGENT_WORK_RATES[selectedAgentConfig]) || 100;
-      
-      const strictMode = agentConfig.STRICT_MODE || false;
-      const bonusOr = agentConfig.BONUS_OR || 50;
-      const bonusAg = agentConfig.BONUS_ARGENT || 10;
-      const joursSemaine = ["Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"];
-
-      return (
-          <div style={{display:'flex', height:'100%'}}>
-              <div style={{width: 260, borderRight:'1px solid #e2e8f0', display:'flex', flexDirection:'column', background:'#f8fafc'}}>
-                  <div style={{padding: '15px 10px', borderBottom: '1px solid #e2e8f0', display:'flex', justifyContent:'space-between', alignItems:'center', background:'white'}}>
-                      <h4 style={{margin:0, color:'#64748b', fontSize:12, textTransform:'uppercase'}}>Agents ({config.CONTROLEURS.length})</h4>
-                      <button onClick={handleAddAgent} style={{fontSize:11, padding:'4px 8px', background:'#ecfdf5', color:'#10b981', border:'1px solid #a7f3d0', borderRadius:4, cursor:'pointer', fontWeight:'bold'}}>+ Ajouter</button>
-                  </div>
-                  <div style={{flex: 1, overflowY:'auto', padding: 10}}>
-                      {config.CONTROLEURS.map((c, index) => {
-                          const r = (config.AGENT_WORK_RATES && config.AGENT_WORK_RATES[c]) || 100;
-                          const isSelected = selectedAgentConfig === c;
-                          return (
-                              <div key={c} onClick={() => setSelectedAgentConfig(c)} style={{
-                                    padding:'6px 10px', cursor:'pointer', borderRadius:6, marginBottom:4, fontSize:13, fontWeight:600,
-                                    background: isSelected ? 'white' : 'transparent', color: isSelected ? '#2563eb' : '#475569',
-                                    boxShadow: isSelected ? '0 1px 2px rgba(0,0,0,0.05)' : 'none', border: isSelected ? '1px solid #cbd5e1' : '1px solid transparent',
-                                    display: 'flex', justifyContent: 'space-between', alignItems:'center'
-                                }}>
-                                  <div style={{display:'flex', alignItems:'center', gap: 6}}>
-                                      <span>{c}</span>
-                                      {r < 100 && <span style={{fontSize:10, background:'#fee2e2', color:'#ef4444', padding:'1px 4px', borderRadius:4}}>{r}%</span>}
-                                  </div>
-                                  {isSelected && (
-                                      <div style={{display:'flex', gap: 4}} onClick={e => e.stopPropagation()}>
-                                          <div style={{display:'flex', flexDirection:'column', gap:1}}>
-                                              <button onClick={() => handleMoveAgent(index, 'UP')} disabled={index === 0} style={{border:'none', background:'transparent', cursor: index === 0 ? 'default':'pointer', padding:0, fontSize:10, opacity: index === 0 ? 0.3 : 1}}>▲</button>
-                                              <button onClick={() => handleMoveAgent(index, 'DOWN')} disabled={index === config.CONTROLEURS.length - 1} style={{border:'none', background:'transparent', cursor: index === config.CONTROLEURS.length - 1 ? 'default':'pointer', padding:0, fontSize:10, opacity: index === config.CONTROLEURS.length - 1 ? 0.3 : 1}}>▼</button>
-                                          </div>
-                                          <button onClick={() => handleRenameAgent(c)} title="Renommer" style={{border:'none', background:'#f1f5f9', color:'#475569', borderRadius:4, cursor:'pointer', padding:'2px 6px', fontSize:11}}>✏️</button>
-                                          <button onClick={() => handleDeleteAgent(c)} title="Supprimer" style={{border:'none', background:'#fee2e2', color:'#ef4444', borderRadius:4, cursor:'pointer', padding:'2px 6px', fontSize:11}}>❌</button>
-                                      </div>
-                                  )}
-                              </div>
-                          );
-                      })}
-                  </div>
-              </div>
-
-              <div style={{flex:1, padding:30, overflowY:'auto'}}>
-                  {!selectedAgentConfig ? (
-                      <div>
-                          <div style={{color:'#94a3b8', textAlign:'center', marginTop:50, marginBottom: 50}}>Sélectionnez un agent à gauche pour configurer ses habitudes individuelles.</div>
-                          
-                          <div style={{background:'white', border:'1px solid #cbd5e1', borderRadius:8, padding:20, boxShadow:'0 2px 4px rgba(0,0,0,0.05)'}}>
-                              <h2 style={{marginTop:0, color:'#1e293b'}}>🚫 Incompatibilités de Recouvrement (Global)</h2>
-                              <p style={{fontSize:13, color:'#64748b'}}>Définissez les paires d'agents qui ne doivent pas se retrouver sur des horaires qui se chevauchent.</p>
-                              
-                              <div style={{display:'flex', gap:15, alignItems:'center', background:'#f8fafc', padding:15, borderRadius:8, border:'1px solid #e2e8f0', flexWrap:'wrap'}}>
-                                  <select style={selectStyle} value={exclA1} onChange={e=>setExclA1(e.target.value)}>
-                                      <option value="">Agent 1...</option>
-                                      {config.CONTROLEURS.map(c=><option key={c} value={c}>{c}</option>)}
-                                  </select>
-                                  <span style={{color:'#94a3b8'}}>⚡</span>
-                                  <select style={selectStyle} value={exclA2} onChange={e=>setExclA2(e.target.value)}>
-                                      <option value="">Agent 2...</option>
-                                      {config.CONTROLEURS.map(c=><option key={c} value={c}>{c}</option>)}
-                                  </select>
-                                  
-                                  <div style={{borderLeft:'1px solid #cbd5e1', height:30}}></div>
-
-                                  <label style={{display:'flex', alignItems:'center', gap:5, cursor:'pointer'}}>
-                                      <input type="checkbox" checked={exclStrict} onChange={e=>setExclStrict(e.target.checked)} />
-                                      <span style={{fontSize:12, fontWeight:600, color: exclStrict ? '#dc2626' : '#d97706'}}>
-                                          {exclStrict ? "Stricte (Interdit)" : "Souple (Pénalité)"}
-                                      </span>
-                                  </label>
-
-                                  <div style={{borderLeft:'1px solid #cbd5e1', height:30}}></div>
-
-                                  <div style={{display:'flex', gap:2}}>
-                                      {joursSemaine.map((j, i) => (
-                                          <div 
-                                            key={i} 
-                                            onClick={() => toggleExclusionDay(i)}
-                                            style={{
-                                                padding:'4px 6px', fontSize:10, fontWeight:'bold', borderRadius:4, cursor:'pointer',
-                                                background: exclDays.includes(i) ? '#2563eb' : '#e2e8f0',
-                                                color: exclDays.includes(i) ? 'white' : '#64748b'
-                                            }}
-                                          >{j}</div>
-                                      ))}
-                                  </div>
-                                  <div style={{fontSize:10, color:'#94a3b8', fontStyle:'italic'}}>{exclDays.length===0 ? "(Tous les jours)" : ""}</div>
-
-                                  <button onClick={handleAddExclusion} style={addButtonStyle('white', '#2563eb', '#1d4ed8')}>+ Ajouter Règle</button>
-                              </div>
-
-                              <div style={{marginTop:20, display:'flex', flexDirection:'column', gap:8}}>
-                                  {(!config.EXCLUSIONS || config.EXCLUSIONS.length === 0) && <div style={{fontSize:13, color:'#94a3b8', fontStyle:'italic'}}>Aucune incompatibilité définie.</div>}
-                                  {config.EXCLUSIONS?.map((excl, idx) => (
-                                      <div key={idx} style={{display:'flex', alignItems:'center', gap:15, padding:10, border:'1px solid #e2e8f0', borderRadius:6, background: excl.isStrict ? '#fef2f2':'#fffbeb'}}>
-                                          <div style={{fontWeight:'bold', width:100, display:'flex', justifyContent:'space-between'}}><span>{excl.agent1}</span> ⚡ <span>{excl.agent2}</span></div>
-                                          <div style={{fontSize:11, padding:'2px 6px', borderRadius:4, background: excl.isStrict ? '#ef4444':'#f59e0b', color:'white', fontWeight:'bold'}}>
-                                              {excl.isStrict ? 'STRICTE' : 'SOUPLE'}
-                                          </div>
-                                          <div style={{fontSize:11, color:'#64748b'}}>
-                                              {excl.days.length === 0 ? "Tous les jours" : "Jours : " + excl.days.map(d => joursSemaine[d]).join(', ')}
-                                          </div>
-                                          <button onClick={() => handleDeleteExclusion(idx)} style={{marginLeft:'auto', border:'none', background:'transparent', color:'#ef4444', cursor:'pointer', fontWeight:'bold'}}>Supprimer</button>
-                                      </div>
-                                  ))}
-                              </div>
-                          </div>
-                      </div>
-                  ) : (
-                      <div>
-                          <div style={{display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:30, borderBottom:'1px solid #e2e8f0', paddingBottom:20}}>
-                              <div>
-                                  <h2 style={{margin:0, color:'#1e293b'}}>Config : <span style={{color:'#2563eb'}}>{selectedAgentConfig}</span></h2>
-                              </div>
-                              <div style={{display:'flex', flexDirection:'column', alignItems:'flex-end', gap:10}}>
-                                  <label style={{display:'flex', alignItems:'center', gap:10, fontSize:13, fontWeight:600, color:'#334155'}}>
-                                      Taux :
-                                      <input type="number" min="0" max="100" value={rate} onChange={(e) => handleRateChange(e.target.value)} style={{width:50, padding:'6px', textAlign:'right', borderRadius:6, border:'1px solid #cbd5e1', fontWeight:'bold', color: rate<100 ? '#ef4444':'#16a34a'}} />
-                                      %
-                                  </label>
-                                  <label style={{display:'flex', alignItems:'center', gap:8, cursor:'pointer', background: isParity ? '#dcfce7' : '#f1f5f9', padding:'6px 12px', borderRadius:6, border: isParity ? '1px solid #16a34a' : '1px solid #cbd5e1'}}>
-                                      <input type="checkbox" checked={isParity} onChange={handleToggleParity} style={{cursor:'pointer'}} />
-                                      <span style={{fontWeight:'bold', fontSize:12, color: isParity ? '#15803d' : '#475569'}}>Parité Stricte</span>
-                                  </label>
-                              </div>
-                          </div>
-
-                          <div style={{marginBottom:20, display:'flex', gap:20, background:'#f8fafc', padding:15, borderRadius:8, border:'1px solid #e2e8f0'}}>
-                                <label style={{display:'flex', alignItems:'center', gap:8, cursor:'pointer', flex:1}}>
-                                    <input type="checkbox" checked={strictMode} onChange={(e) => handleCycleSettingChange('STRICT_MODE', e.target.checked)} />
-                                    <div>
-                                        <div style={{fontSize:13, fontWeight:700, color: strictMode?'#dc2626':'#64748b'}}>Mode Strict (Force Respect)</div>
-                                        <div style={{fontSize:11, color:'#94a3b8'}}>Interdit tout enchaînement non listé ci-dessous.</div>
-                                    </div>
-                                </label>
-                                <label style={{display:'flex', alignItems:'center', gap:5}}>
-                                    <span style={{fontSize:12, fontWeight:600, color:'#b45309'}}>Bonus OR:</span>
-                                    <input type="number" value={bonusOr} onChange={(e) => handleCycleSettingChange('BONUS_OR', parseInt(e.target.value))} style={{width:50, padding:4, borderRadius:4, border:'1px solid #d1d5db'}} />
-                                </label>
-                                <label style={{display:'flex', alignItems:'center', gap:5}}>
-                                    <span style={{fontSize:12, fontWeight:600, color:'#475569'}}>Bonus AG:</span>
-                                    <input type="number" value={bonusAg} onChange={(e) => handleCycleSettingChange('BONUS_ARGENT', parseInt(e.target.value))} style={{width:50, padding:4, borderRadius:4, border:'1px solid #d1d5db'}} />
-                                </label>
-                          </div>
-
-                          <div style={{marginBottom:30, background:'#fffbeb', border:'1px solid #fcd34d', borderRadius:8, padding:20}}>
-                              <h3 style={{marginTop:0, color:'#b45309', fontSize:14}}>🥇 Séquences OR</h3>
-                              <div style={{display:'flex', gap:10, marginBottom:15, alignItems:'center'}}>
-                                  <select style={selectStyle} value={newCycleOr1} onChange={e=>setNewCycleOr1(e.target.value)}><option value="">J</option>{shifts.map(s=><option key={s} value={s}>{s}</option>)}</select>
-                                  <span>➜</span>
-                                  <select style={selectStyle} value={newCycleOr2} onChange={e=>setNewCycleOr2(e.target.value)}><option value="">J+1</option>{shifts.map(s=><option key={s} value={s}>{s}</option>)}</select>
-                                  <button onClick={()=>handleAddCycle('OR')} style={addButtonStyle('#b45309', '#fffbeb', '#fcd34d')}>+ Ajouter</button>
-                              </div>
-                              <div style={{display:'flex', flexWrap:'wrap', gap:10}}>
-                                  {agentConfig.OR?.map((pair: string[], idx: number) => (
-                                      <div key={idx} style={tagStyle('#b45309', '#fff7ed', '#fed7aa')}>
-                                          {pair[0]} ➜ {pair[1]} <span onClick={()=>handleDeleteCycle('OR', idx)} style={{cursor:'pointer', marginLeft:8, fontWeight:'bold'}}>×</span>
-                                      </div>
-                                  ))}
-                              </div>
-                          </div>
-
-                          <div style={{background:'#f8fafc', border:'1px solid #cbd5e1', borderRadius:8, padding:20}}>
-                              <h3 style={{marginTop:0, color:'#475569', fontSize:14}}>🥈 Séquences ARGENT</h3>
-                              <div style={{display:'flex', gap:10, marginBottom:15, alignItems:'center'}}>
-                                  <select style={selectStyle} value={newCycleAg1} onChange={e=>setNewCycleAg1(e.target.value)}><option value="">J</option>{shifts.map(s=><option key={s} value={s}>{s}</option>)}</select>
-                                  <span>➜</span>
-                                  <select style={selectStyle} value={newCycleAg2} onChange={e=>setNewCycleAg2(e.target.value)}><option value="">J+1</option>{shifts.map(s=><option key={s} value={s}>{s}</option>)}</select>
-                                  <button onClick={()=>handleAddCycle('ARGENT')} style={addButtonStyle('#475569', '#f1f5f9', '#cbd5e1')}>+ Ajouter</button>
-                              </div>
-                              <div style={{display:'flex', flexWrap:'wrap', gap:10}}>
-                                  {agentConfig.ARGENT?.map((pair: string[], idx: number) => (
-                                      <div key={idx} style={tagStyle('#475569', '#f8fafc', '#e2e8f0')}>
-                                          {pair[0]} ➜ {pair[1]} <span onClick={()=>handleDeleteCycle('ARGENT', idx)} style={{cursor:'pointer', marginLeft:8, fontWeight:'bold'}}>×</span>
-                                      </div>
-                                  ))}
-                              </div>
-                          </div>
-                      </div>
-                  )}
-              </div>
-          </div>
-      );
-  };
+  const tabButtonStyle = (selected: boolean, isVersion = false): React.CSSProperties => ({
+      padding: isVersion ? '6px 10px' : '6px 12px', borderRadius: 6,
+      border: isVersion ? `1px solid ${selected ? '#86efac' : '#e2e8f0'}` : 'none',
+      background: selected ? (isVersion ? '#f0fdf4' : '#eff6ff') : 'transparent',
+      color: selected ? (isVersion ? '#15803d' : '#2563eb') : '#64748b',
+      cursor: 'pointer', fontWeight: 'bold', fontSize: isVersion ? 12 : undefined
+  });
 
   return (
     <div style={{display: 'flex', flexDirection: 'column', height: '100vh', background: '#f8fafc', fontFamily: 'sans-serif'}}>
         <header style={{height: 60, background: 'white', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', padding: '0 20px', justifyContent: 'space-between', flexShrink: 0}}>
-            <div style={{display:'flex', gap:10, alignItems:'center'}}><span style={{fontSize:20}}>✈️</span> <span style={{fontWeight:'bold'}}>TDS Manager</span></div>
+            <div style={{display:'flex', gap:10, alignItems:'center'}}><span style={{fontSize:20}}>✈️</span> <span style={{fontWeight:'bold'}}>TDS Guru</span></div>
             <div style={{display:'flex', gap:5}}>
-                {['Planning', 'Desiderata', 'Bilan', 'Config'].map(t => (
-                    <button key={t} onClick={() => { setActiveTab(t.toLowerCase() as any); setSelectedAgentConfig(""); }} style={{padding:'6px 12px', borderRadius:6, border:'none', background: activeTab===t.toLowerCase()?'#eff6ff':'transparent', color: activeTab===t.toLowerCase()?'#2563eb':'#64748b', cursor:'pointer', fontWeight:'bold'}}>{t}</button>
+                <button onClick={() => setActiveTab('planning')} style={tabButtonStyle(activeTab === 'planning')}>Planning</button>
+                {savedPlannings.map(p => (
+                    <button key={p.version} onClick={() => setActiveTab(`v${p.version}`)} style={tabButtonStyle(activeTab === `v${p.version}`, true)} title={`Conservé le ${new Date(p.createdAt).toLocaleString()} — jours ${p.startDay} → ${p.endDay} (${p.year})`}>{versionLabel(p.version)}</button>
+                ))}
+                {(['Desiderata', 'Bilan', 'Config'] as const).map(t => (
+                    <button key={t} onClick={() => setActiveTab(t.toLowerCase() as TabId)} style={tabButtonStyle(activeTab === t.toLowerCase())}>{t}</button>
                 ))}
             </div>
             <div style={{display:'flex', gap:10, alignItems:'center'}}>
-                {activeTab === 'planning' && (
+                {isPlanningLikeTab && (
                     <div style={{display:'flex', gap: 5}}>
-                        <button onClick={handleCopyToExcel} style={{background: '#f0fdf4', color: '#16a34a', border: '1px solid #bbf7d0', padding: '6px 12px', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600, display:'flex', alignItems:'center', gap:5}}>📋 Copier</button>
+                        {activeTab === 'planning' && planning.length > 0 && (
+                            currentPlanningVersion !== null ? (
+                                <button disabled style={{...toolbarButtonStyle('#f8fafc', '#64748b', '#e2e8f0'), cursor: 'default'}} title="Ce planning est déjà conservé">✅ Conservé ({versionLabel(currentPlanningVersion)})</button>
+                            ) : (
+                                <button onClick={handleSavePlanning} disabled={loading} style={toolbarButtonStyle('#eef2ff', '#4f46e5', '#c7d2fe')} title={`Conserver ce planning dans un onglet V0 à V${MAX_SAVED_VERSIONS - 1}`}>💾 Conserver</button>
+                            )
+                        )}
+                        {((activeTab === 'planning' && planning.length > 0) || activeVersion) && (
+                            <button
+                                onClick={() => activeVersion
+                                    ? handleInjectIntoDesiderata(activeVersion.data, versionLabel(activeVersion.version))
+                                    : handleInjectIntoDesiderata(planning, currentPlanningVersion !== null ? versionLabel(currentPlanningVersion) : 'courant')}
+                                style={toolbarButtonStyle('#fff7ed', '#c2410c', '#fed7aa')}
+                                title="Remplacer le contenu de l'onglet Désidérata par ce planning"
+                            >↩️ Injecter dans Désidérata</button>
+                        )}
+                        {activeVersion && (
+                            <button onClick={() => handleDeleteVersion(activeVersion.version)} style={toolbarButtonStyle('#fee2e2', '#dc2626', '#fca5a5')} title="Supprimer cette version">🗑️ Supprimer</button>
+                        )}
+                        <button onClick={handleCopyToExcel} style={toolbarButtonStyle('#f0fdf4', '#16a34a', '#bbf7d0')}>📋 Copier</button>
                         <button onClick={() => setShowDesiderataMatch(!showDesiderataMatch)} style={{background: showDesiderataMatch ? '#e0f2fe' : 'transparent', color: showDesiderataMatch ? '#0284c7' : '#64748b', border: showDesiderataMatch ? '1px solid #7dd3fc' : '1px solid #e2e8f0', padding: '6px 12px', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600}}>{showDesiderataMatch ? '👁️ Masquer Demandes' : '👁️ Voir Demandes'}</button>
-                        <button onClick={() => setHideOff(!hideOff)} style={{background: hideOff ? '#f1f5f9' : 'transparent', color: hideOff ? '#334155' : '#64748b', border: hideOff ? '1px solid #cbd5e1' : '1px solid #e2e8f0', padding: '6px 12px', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600}}>{hideOff ? '👻 Voir OFF' : '👻 Masquer OFF'}</button>
                     </div>
                 )}
                 {activeTab === 'desiderata' && (
                     <div style={{display:'flex', gap: 5}}>
                         <button onClick={handleToggleAllCSoft} style={{background:'#fef3c7', color:'#b45309', border:'1px solid #fde68a', padding:'6px 12px', borderRadius:6, cursor:'pointer', fontSize: 12, fontWeight: 600}} title="Rendre tous les congés optionnels">🏖️ C Soft</button>
                         <button onClick={handleToggleAllSoft} style={{background:'#f3e8ff', color:'#9333ea', border:'1px solid #d8b4fe', padding:'6px 12px', borderRadius:6, cursor:'pointer', fontSize: 12, fontWeight: 600}} title="Priorité basse (Violet)">{softConstraints.size > 0 ? '🟣 Tout Reset' : '🟣 Tout Soft'}</button>
+                        <button onClick={handleClearDesiderata} style={{background:'#fee2e2', color:'#dc2626', border:'1px solid #fca5a5', padding:'6px 12px', borderRadius:6, cursor:'pointer', fontSize: 12, fontWeight: 600}} title="Effacer tous les désidérata">🗑️ Tout Effacer</button>
                     </div>
                 )}
                 <input type="range" min="50" max="150" value={zoomLevel} onChange={e => setZoomLevel(Number(e.target.value))} style={{width:80}} />
@@ -693,24 +579,54 @@ function App() {
 
         <div style={{flex:1, display:'flex', overflow:'hidden'}}>
             <div style={{flex:1, display:'flex', flexDirection:'column'}}>
+                {loading && (
+                    <div style={{width:'100%', height: 4, background:'#e2e8f0', overflow:'hidden'}}>
+                        <div style={{width:`${progress}%`, height:'100%', background:'#2563eb', transition:'width 0.3s ease'}} />
+                    </div>
+                )}
                 {status.msg && <div style={{padding:10, background: status.type==='error'?'#fee2e2':'#dcfce7', color: status.type==='error'?'#b91c1c':'#15803d'}}>{status.msg}</div>}
+                {activeVersion && (
+                    <div style={{padding:'6px 12px', fontSize:12, background:'#f0fdf4', color:'#166534', borderBottom:'1px solid #dcfce7'}}>
+                        <b>{versionLabel(activeVersion.version)}</b> — conservé le {new Date(activeVersion.createdAt).toLocaleString()} · jours {activeVersion.startDay} → {activeVersion.endDay} ({activeVersion.year})
+                        {(activeVersion.startDay !== startDay || activeVersion.endDay !== endDay || activeVersion.year !== year) && (
+                            <span style={{color:'#b45309', marginLeft:8}}>⚠️ Période différente des paramètres actuels ({startDay} → {endDay}, {year})</span>
+                        )}
+                    </div>
+                )}
                 <div style={{flex:1, background:'white', overflow:'hidden'}}>
-                    {(activeTab === 'planning' || activeTab === 'desiderata') && (
+                    {(isPlanningLikeTab || activeTab === 'desiderata') && (
                         <PlanningTable 
                             data={gridData} year={year} startDay={startDay} endDay={endDay} config={config}
                             isDesiderataView={activeTab === 'desiderata'} preAssignments={preAssignments}
-                            showDesiderataMatch={activeTab === 'planning' ? showDesiderataMatch : false}
+                            showDesiderataMatch={isPlanningLikeTab ? showDesiderataMatch : false}
                             softConstraints={softConstraints} onToggleSoft={handleToggleSoft}
-                            zoomLevel={zoomLevel} hideOff={hideOff}
+                            orangeConstraints={orangeConstraints} onToggleOrange={handleToggleOrange}
+                            zoomLevel={zoomLevel}
                             optionalCoverage={optionalCoverage} onToggleOptionalCoverage={handleToggleOptionalCoverage}
                             onToggleGlobalOptional={handleToggleGlobalOptional}
                             onUpdateBalance={handleUpdateBalance}
                             onToggleRowSoft={handleToggleRowSoft}
+                            onCellValueChanged={handleCellValueChanged}
                             gridRef={gridRef}
                         />
                     )}
                     {activeTab === 'bilan' && <Bilan planning={planning} config={config} year={year} startDay={startDay} endDay={endDay} />}
-                    {activeTab === 'config' && renderConfigTab()}
+                    {activeTab === 'config' && (
+                        <ConfigManager
+                            config={config}
+                            onUpdateConfig={updateConfig}
+                            year={year}
+                            onYearChange={handleYearChange}
+                            startDay={startDay}
+                            endDay={endDay}
+                            onStartDayChange={setStartDay}
+                            onEndDayChange={setEndDay}
+                            onExportConfig={handleExportConfig}
+                            onImportConfig={handleImportConfig}
+                            onImportSheet={handleImport}
+                            onUrlChange={handleUrlChange}
+                        />
+                    )}
                 </div>
             </div>
 
@@ -728,6 +644,21 @@ function App() {
                         <h3 style={sidebarTitleStyle}>📗 SOURCE CSV (LECTURE)</h3>
                         <div style={{marginBottom:10}}><label style={labelStyle}>URL Google Sheet (Public)</label><input type="text" value={config.SHEET_URL || ""} onChange={e=>handleUrlChange(e.target.value)} style={inputStyle}/></div>
                         <button onClick={handleImport} style={secondaryButtonStyle}>📥 Importer Désidérata</button>
+                    </div>
+
+                    <div style={sidebarSectionStyle}>
+                        <h3 style={{...sidebarTitleStyle, color:'#0284c7'}}>🔌 SOLVER BACKEND (PLUG-IN)</h3>
+                        <div style={{marginBottom:10}}>
+                            <label style={labelStyle}>URL API Optimisation</label>
+                            <input 
+                                type="text" 
+                                value={config.SOLVER_URL || ""} 
+                                placeholder={DEFAULT_SOLVER_URL} 
+                                onChange={e=>handleSolverUrlChange(e.target.value)} 
+                                style={inputStyle}
+                                title="URL de l'API de résolution (laisser vide pour utiliser le backend par défaut)"
+                            />
+                        </div>
                     </div>
 
                     <div style={sidebarSectionStyle}>
