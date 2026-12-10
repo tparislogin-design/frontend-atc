@@ -12,7 +12,7 @@ import { convertPreAssignmentsToRows } from './utils/dataConverters';
 import { decimalToTime, timeToDecimal } from './utils/timeConverters';
 
 // Services / Plug-in Solver
-import { optimizePlanning, DEFAULT_SOLVER_URL } from './services/solver';
+import { optimizePlanning, DEFAULT_SOLVER_URL, SOLVER_URL_PRESETS } from './services/solver';
 
 // Import de TYPE
 import type { AppConfig } from './utils/types';
@@ -650,14 +650,37 @@ function App() {
                         <h3 style={{...sidebarTitleStyle, color:'#0284c7'}}>🔌 SOLVER BACKEND (PLUG-IN)</h3>
                         <div style={{marginBottom:10}}>
                             <label style={labelStyle}>URL API Optimisation</label>
-                            <input 
-                                type="text" 
-                                value={config.SOLVER_URL || ""} 
-                                placeholder={DEFAULT_SOLVER_URL} 
-                                onChange={e=>handleSolverUrlChange(e.target.value)} 
-                                style={inputStyle}
-                                title="URL de l'API de résolution (laisser vide pour utiliser le backend par défaut)"
-                            />
+                            {(() => {
+                                const current = (config.SOLVER_URL || "").trim();
+                                const isPreset = current === "" || SOLVER_URL_PRESETS.some(p => p.url === current);
+                                const defaultLabel = SOLVER_URL_PRESETS.find(p => p.url === DEFAULT_SOLVER_URL)?.label || DEFAULT_SOLVER_URL;
+                                return (
+                                    <>
+                                        <select
+                                            value={isPreset ? current : "__custom__"}
+                                            onChange={e => handleSolverUrlChange(e.target.value === "__custom__" ? "https://" : e.target.value)}
+                                            style={inputStyle}
+                                            title="Backend utilisé pour la résolution"
+                                        >
+                                            <option value="">Par défaut ({defaultLabel})</option>
+                                            {SOLVER_URL_PRESETS.map(p => (
+                                                <option key={p.url} value={p.url}>{p.label} — {p.url}</option>
+                                            ))}
+                                            <option value="__custom__">Autre URL…</option>
+                                        </select>
+                                        {!isPreset && (
+                                            <input
+                                                type="text"
+                                                value={config.SOLVER_URL || ""}
+                                                placeholder={DEFAULT_SOLVER_URL}
+                                                onChange={e=>handleSolverUrlChange(e.target.value)}
+                                                style={{...inputStyle, marginTop:6}}
+                                                title="URL personnalisée de l'API de résolution"
+                                            />
+                                        )}
+                                    </>
+                                );
+                            })()}
                         </div>
                     </div>
 

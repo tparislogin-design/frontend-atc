@@ -1,6 +1,12 @@
 import axios from 'axios';
 import type { OptimizationParams, OptimizationResult, SolverBackendPlugin, PlanningRow } from './types';
 
+// Backends solveur connus, proposés dans la liste des réglages
+export const SOLVER_URL_PRESETS: { label: string; url: string }[] = [
+  { label: 'Render', url: 'https://tds-backend-wyuz.onrender.com/api/optimize' },
+  { label: 'Hugging Face (TY)', url: 'https://ttttty-ty.hf.space/api/optimize' },
+];
+
 export const DEFAULT_SOLVER_URL =
   import.meta.env.VITE_API_URL || 'https://ttttty-ty.hf.space/api/optimize';
 
