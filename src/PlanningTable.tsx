@@ -220,7 +220,9 @@ const AgentCellRenderer = (props: any) => {
                         const req = preAssignments[agentName][dayStr];
                         if (req) {
                             const allowed = safeString(req).split(/[,/ ]+/).map((s: string) => normalize(s)).filter((s: string) => s !== '');
-                            if (allowed.length > 0 && !allowed.includes(actualCode)) refusedCount++;
+                            // Case vide dans le planning = jour non travaillé (équivalent OFF)
+                            const effectiveCode = actualCode === '' ? 'OFF' : actualCode;
+                            if (allowed.length > 0 && !allowed.includes(effectiveCode)) refusedCount++;
                         }
                     }
                 }
@@ -292,7 +294,7 @@ const AgentCellRenderer = (props: any) => {
 
 const ShiftCellRenderer = (props: any) => {
     const rawVal = props.value;
-    const { preAssignments, showDesiderataMatch, softConstraints, onToggleSoft, isDesiderataView, hideOff, config } = props.context || {};
+    const { preAssignments, showDesiderataMatch, softConstraints, orangeConstraints, onToggleSoft, onToggleOrange, isDesiderataView, config } = props.context || {};
     const agentName = props.data.Agent;
     const dayNum = props.colDef.headerComponentParams.dayNum;
 
@@ -302,8 +304,10 @@ const ShiftCellRenderer = (props: any) => {
         return s;
     };
 
-    const displayVal = normalize(rawVal);
-    if (displayVal === '') return null;
+    const normalizedVal = normalize(rawVal);
+    // Dans le planning, les OFF ne sont pas affichés : une case vide = jour non travaillé
+    const displayVal = !isDesiderataView && normalizedVal === 'OFF' ? '' : normalizedVal;
+    const matchVal = !isDesiderataView && displayVal === '' ? 'OFF' : displayVal;
 
     const lockedUntil = config?.CONTRAT?.LOCKED_UNTIL_DAY || 0;
     const isLocked = dayNum <= lockedUntil;
@@ -316,12 +320,20 @@ const ShiftCellRenderer = (props: any) => {
     }
 
     const hasRequest = allowedCodes.length > 0;
-    const isMatch = hasRequest && allowedCodes.includes(displayVal);
+    const isMatch = hasRequest && allowedCodes.includes(matchVal);
+
+    // Case vide : rien à afficher, sauf la bordure de comparaison avec la demande
+    if (displayVal === '' && (isDesiderataView || isLocked || !showDesiderataMatch || !hasRequest)) return null;
     const cellKey = `${agentName}_${dayNum}`;
     const isSoft = softConstraints && softConstraints.has(cellKey);
+    const isOrange = orangeConstraints && orangeConstraints.has(cellKey);
 
     const getBorderStyle = () => {
-        if (isDesiderataView) return isSoft ? '2px solid #9333ea' : '1px solid #cbd5e1';
+        if (isDesiderataView) {
+            if (isSoft) return '2px solid #9333ea';
+            if (isOrange) return '2px solid #ea580c';
+            return '1px solid #cbd5e1';
+        }
         if (isLocked) return `1px solid ${style.border}`;
         if (showDesiderataMatch && hasRequest) return isMatch ? '2px solid #16a34a' : '2px solid #ef4444';
         return `1px solid ${style.border}`;
@@ -339,10 +351,8 @@ const ShiftCellRenderer = (props: any) => {
         case 'A2': style = { color: '#dc2626', bg: '#fee2e2', border: '#fecaca' }; break;
         case 'S': style = { color: '#9333ea', bg: '#f3e8ff', border: '#d8b4fe' }; break;
         case 'C': style = { color: '#db2777', bg: '#fce7f3', border: '#fbcfe8' }; break;
-        case 'OFF': 
-            if (!isDesiderataView && hideOff) style = { color: 'transparent', bg: 'transparent', border: 'transparent' };
-            else style = { color: '#000000', bg: 'transparent', border: 'transparent' }; 
-            break;
+        case 'OFF': style = { color: '#000000', bg: 'transparent', border: 'transparent' }; break;
+        case '': style = { color: 'transparent', bg: 'transparent', border: 'transparent' }; break;
         case 'FSAU':
         case 'FH': style = { color: '#b45309', bg: '#fef3c7', border: '#fde68a' }; break;
         case 'B': style = { color: '#475569', bg: '#ffffff', border: '#e2e8f0' }; break;
@@ -350,7 +360,19 @@ const ShiftCellRenderer = (props: any) => {
     }
 
     const handleContextMenu = (e: React.MouseEvent) => {
-        if (isDesiderataView && onToggleSoft) { e.preventDefault(); onToggleSoft(agentName, dayNum); }
+        if (!isDesiderataView) return;
+        e.preventDefault();
+    };
+
+    const handleClick = (e: React.MouseEvent) => {
+        if (!isDesiderataView) return;
+        if (e.shiftKey) {
+            e.preventDefault();
+            if (onToggleSoft) onToggleSoft(agentName, dayNum);
+        } else if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            if (onToggleOrange) onToggleOrange(agentName, dayNum);
+        }
     };
 
     let tooltip = undefined;
@@ -364,12 +386,13 @@ const ShiftCellRenderer = (props: any) => {
     const isRed = finalBorder.includes('#ef4444');
     const isGreen = finalBorder.includes('#16a34a');
     const isPurple = finalBorder.includes('#9333ea');
+    const isOrangeBorder = finalBorder.includes('#ea580c');
     const finalOpacity = (isLocked && displayVal !== 'OFF') ? 0.7 : 1;
 
     return (
-        <div onContextMenu={handleContextMenu} title={tooltip} style={{display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%', width: '100%', cursor: isDesiderataView ? 'context-menu' : 'default', opacity: finalOpacity}}>
-            <span style={{backgroundColor: style.bg, color: style.color, border: finalBorder, borderRadius: '6px', padding: (isRed || isGreen || isPurple) ? '1px 0' : '2px 0', fontSize: '10px', fontWeight: '700', width: '34px', textAlign: 'center', boxShadow: isRed ? '0 0 4px rgba(239, 68, 68, 0.5)' : (isGreen ? '0 0 4px rgba(22, 163, 74, 0.5)' : (isPurple ? '0 0 4px rgba(147, 51, 234, 0.5)' : 'none')), display: 'inline-block', transform: (isRed || isGreen || isPurple) ? 'scale(1.05)' : 'scale(1)', transition: 'all 0.1s'}}>
-                {displayVal}
+        <div onContextMenu={handleContextMenu} onClick={handleClick} title={tooltip} style={{display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%', width: '100%', cursor: isDesiderataView ? 'pointer' : 'default', opacity: finalOpacity}}>
+            <span style={{backgroundColor: style.bg, color: style.color, border: finalBorder, borderRadius: '6px', padding: (isRed || isGreen || isPurple || isOrangeBorder) ? '1px 0' : '2px 0', fontSize: '10px', fontWeight: '700', width: '34px', textAlign: 'center', boxShadow: isRed ? '0 0 4px rgba(239, 68, 68, 0.5)' : (isGreen ? '0 0 4px rgba(22, 163, 74, 0.5)' : (isPurple ? '0 0 4px rgba(147, 51, 234, 0.5)' : (isOrangeBorder ? '0 0 4px rgba(234, 88, 12, 0.5)' : 'none'))), display: 'inline-block', transform: (isRed || isGreen || isPurple || isOrangeBorder) ? 'scale(1.05)' : 'scale(1)', transition: 'all 0.1s'}}>
+                {displayVal || '\u00A0'}
             </span>
         </div>
     );
@@ -387,13 +410,15 @@ interface PlanningTableProps {
   showDesiderataMatch?: boolean;
   zoomLevel?: number;
   softConstraints?: Set<string>;
+  orangeConstraints?: Set<string>;
   onToggleSoft?: (agent: string, day: number) => void;
-  hideOff?: boolean;
+  onToggleOrange?: (agent: string, day: number) => void;
   optionalCoverage?: Record<string, string[]>;
   onToggleOptionalCoverage?: (day: number, shift: string) => void;
   onToggleGlobalOptional?: (shift: string) => void;
   onUpdateBalance?: (agent: string, val: number) => void;
   onToggleRowSoft?: (agent: string) => void;
+  onCellValueChanged?: (event: any) => void;
   gridRef?: React.RefObject<any>; // NOUVEAU : Référence pour copier
 }
 
@@ -449,7 +474,7 @@ const PlanningTable: React.FC<PlanningTableProps> = (props) => {
         headerComponentParams: { displayName: date.toLocaleDateString('fr-FR', { weekday: 'short' }), dayNum: dayNum, fullDate: dateStr, config: config, context: gridContext },
         cellRenderer: 'shiftCellRenderer',
         cellStyle: { display: 'flex', justifyContent: 'center', alignItems: 'center', borderRight: '1px solid #bdc3c7', padding: 0, backgroundColor: cellBg },
-        editable: false 
+        editable: isDesiderataView 
       });
     });
     return cols; 
@@ -468,6 +493,7 @@ const PlanningTable: React.FC<PlanningTableProps> = (props) => {
         defaultColDef={{ resizable: true, sortable: false, filter: false, suppressHeaderMenuButton: true }} 
         headerHeight={headerHeight} 
         rowHeight={50}     
+        onCellValueChanged={props.onCellValueChanged}
         
         // Configuration de la copie (sans les guillemets parasites d'AG Grid)
         suppressCopyRowsToClipboard={false}

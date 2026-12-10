@@ -206,13 +206,27 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({ config, onSave, onClose }) =>
 
               <div style={sectionStyle}>
                 <h4 style={sectionTitleStyle}>💤 Repos & Cycles</h4>
-                <label style={{...labelStyle, flexDirection:'row', alignItems:'center', gap:'10px', cursor:'pointer'}}>
-                  <input type="checkbox" 
-                    checked={localConfig.CONTRAT.REQUIRE_2_CONSECUTIVE_REST_DAYS !== false}
-                    onChange={(e) => setLocalConfig({...localConfig, CONTRAT: {...localConfig.CONTRAT, REQUIRE_2_CONSECUTIVE_REST_DAYS: e.target.checked}})}
-                    style={{width:'20px', height:'20px'}}
-                  />
-                  <span>Imposer <strong>2 jours de repos CONSÉCUTIFS</strong> (sur 7j glissants)</span>
+                <label style={labelStyle}>
+                  Mode de Repos Consécutif (2 jours OFF)
+                  <select
+                    value={localConfig.CONTRAT.REST_DAYS_MODE || (localConfig.CONTRAT.REQUIRE_2_CONSECUTIVE_REST_DAYS !== false ? 'rolling_7' : 'none')}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLocalConfig({
+                        ...localConfig,
+                        CONTRAT: {
+                          ...localConfig.CONTRAT,
+                          REST_DAYS_MODE: val as any,
+                          REQUIRE_2_CONSECUTIVE_REST_DAYS: val !== 'none'
+                        }
+                      });
+                    }}
+                    style={inputStyle}
+                  >
+                    <option value="rolling_7">Imposer 2 jours de repos consécutifs sur 7 jours glissants</option>
+                    <option value="calendar_week">Imposer 2 jours de repos consécutifs par semaine calendaire</option>
+                    <option value="none">Aucune exigence de repos consécutifs</option>
+                  </select>
                 </label>
                 
                 <div style={{display:'grid', gridTemplateColumns:'1fr 1fr', gap:'15px', marginTop:'10px'}}>
